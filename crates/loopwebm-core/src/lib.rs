@@ -8,10 +8,12 @@ pub mod color;
 pub mod encode;
 pub mod frames;
 pub mod options;
+pub mod overlay;
 pub mod webm;
 
 pub use frames::{FramePlan, Source};
 pub use options::{parse_hex_color, Axis, Direction, LoopOptions};
+pub use overlay::{Overlay, OverlayPlacement};
 
 use std::fs::File;
 use std::io::BufWriter;
@@ -68,10 +70,12 @@ pub struct RenderSummary {
 
 /// Render `img` as a looping WebM at `output`.
 ///
+/// `overlay`, if given, is drawn on top of every frame and does not move.
 /// `progress(done, total)` is called after each encoded frame. Setting `cancel`
 /// stops the render, deletes the partial file and returns [`Error::Cancelled`].
 pub fn render(
     img: &image::RgbaImage,
+    overlay: Option<Overlay<'_>>,
     opts: &LoopOptions,
     output: &Path,
     mut progress: impl FnMut(u32, u32),
@@ -82,6 +86,9 @@ pub fn render(
     let (width, height) = (src.width, src.height);
     let n = opts.frame_count(width, height);
     let plan = FramePlan::for_image(width, height, n, opts.direction);
+    let overlay = overlay
+        .map(|o| crate::overlay::PreparedOverlay::new(o.image, &o.placement, width, height))
+        .transpose()?;
 
     let mut enc = encode::Vp9Encoder::new(&encode::EncoderConfig {
         width,
@@ -104,7 +111,7 @@ pub fn render(
         std::thread::scope(|s| -> Result<(), Error> {
             let (tx, rx) = mpsc::sync_channel::<color::I420>(3);
             let (ret_tx, ret_rx) = mpsc::channel::<color::I420>();
-            let src = &src;
+            let (src, overlay) = (&src, &overlay);
             s.spawn(move || {
                 let mut rgb = vec![0u8; src.rgb.len()];
                 for k in 0..n {
@@ -112,6 +119,9 @@ pub fn render(
                         break;
                     }
                     frames::render_frame(src, &plan, k, &mut rgb);
+                    if let Some(ov) = overlay {
+                        ov.composite(&mut rgb);
+                    }
                     let mut yuv = ret_rx.try_recv().unwrap_or_else(|_| color::I420::new(width, height));
                     color::rgb_to_i420(&rgb, &mut yuv);
                     if tx.send(yuv).is_err() {
@@ -198,7 +208,7 @@ mod tests {
         let opts = LoopOptions { fps: 24, px_per_frame: 2.0, cpu_used: 8, ..Default::default() };
         let out = tmpdir().join("loop.webm");
         let mut calls = 0;
-        let s = render(&img, &opts, &out, |_, _| calls += 1, &AtomicBool::new(false)).unwrap();
+        let s = render(&img, None, &opts, &out, |_, _| calls += 1, &AtomicBool::new(false)).unwrap();
         assert_eq!(s.frames, 32);
         assert_eq!(calls, 32);
         let buf = std::fs::read(&out).unwrap();
@@ -225,7 +235,7 @@ mod tests {
             ..Default::default()
         };
         let out = tmpdir().join("odd.webm");
-        let s = render(&img, &opts, &out, |_, _| {}, &AtomicBool::new(false)).unwrap();
+        let s = render(&img, None, &opts, &out, |_, _| {}, &AtomicBool::new(false)).unwrap();
         assert_eq!(s.frames, 11);
         let p = webm::probe(&std::fs::read(&out).unwrap()).unwrap();
         assert_eq!((p.width, p.height, p.frames), (33, 17, 11));
@@ -237,7 +247,7 @@ mod tests {
         for direction in [Direction::TopToBottom, Direction::BottomToTop] {
             let opts = LoopOptions { fps: 15, direction, seam_blur: true, blur_width: 3, cpu_used: 8, ..Default::default() };
             let out = tmpdir().join(format!("{direction:?}.webm"));
-            let s = render(&img, &opts, &out, |_, _| {}, &AtomicBool::new(false)).unwrap();
+            let s = render(&img, None, &opts, &out, |_, _| {}, &AtomicBool::new(false)).unwrap();
             assert_eq!(s.frames, 30, "{direction:?}");
             let p = webm::probe(&std::fs::read(&out).unwrap()).unwrap();
             assert_eq!((p.width, p.height, p.frames), (40, 30, 30));
@@ -249,8 +259,36 @@ mod tests {
         let img = test_image(64, 64);
         let out = tmpdir().join("cancel.webm");
         let cancel = AtomicBool::new(true);
-        let r = render(&img, &LoopOptions::default(), &out, |_, _| {}, &cancel);
+        let r = render(&img, None, &LoopOptions::default(), &out, |_, _| {}, &cancel);
         assert!(matches!(r, Err(Error::Cancelled)));
+        assert!(!out.exists());
+        assert!(!partial_path(&out).exists());
+    }
+
+    #[test]
+    fn encodes_with_an_overlay() {
+        let img = test_image(64, 48);
+        // Half-transparent overlay, scaled and hanging off the right edge.
+        let ov = image::RgbaImage::from_pixel(20, 10, image::Rgba([255, 200, 0, 128]));
+        let placement = OverlayPlacement { x: 50, y: 10, scale: 1.5 };
+        let opts = LoopOptions { fps: 24, px_per_frame: 4.0, cpu_used: 8, ..Default::default() };
+        let out = tmpdir().join("overlay.webm");
+        let overlay = Some(Overlay { image: &ov, placement });
+        let s = render(&img, overlay, &opts, &out, |_, _| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(s.frames, 16);
+        let p = webm::probe(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!((p.width, p.height, p.frames), (64, 48, 16));
+    }
+
+    #[test]
+    fn off_frame_overlay_fails_before_writing() {
+        let img = test_image(32, 32);
+        let ov = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 255, 255, 255]));
+        let placement = OverlayPlacement { x: 32, y: 0, scale: 1.0 };
+        let out = tmpdir().join("offframe.webm");
+        let overlay = Some(Overlay { image: &ov, placement });
+        let r = render(&img, overlay, &LoopOptions::default(), &out, |_, _| {}, &AtomicBool::new(false));
+        assert!(matches!(r, Err(Error::InvalidOption(_))));
         assert!(!out.exists());
         assert!(!partial_path(&out).exists());
     }

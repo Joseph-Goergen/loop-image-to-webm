@@ -1,6 +1,6 @@
 use clap::{Parser, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
-use loopwebm_core::{self as core, Direction, LoopOptions};
+use loopwebm_core::{self as core, overlay::centered_offset, Direction, LoopOptions, Overlay, OverlayPlacement};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,6 +70,22 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     threads: usize,
 
+    /// Still image drawn on top of every frame; it does not scroll (transparency is kept)
+    #[arg(long, value_name = "IMAGE")]
+    overlay: Option<PathBuf>,
+
+    /// Overlay left edge in pixels; may be negative [default: centred]
+    #[arg(long, value_name = "PX", requires = "overlay", allow_negative_numbers = true)]
+    overlay_x: Option<i32>,
+
+    /// Overlay top edge in pixels; may be negative [default: centred]
+    #[arg(long, value_name = "PX", requires = "overlay", allow_negative_numbers = true)]
+    overlay_y: Option<i32>,
+
+    /// Overlay size relative to its own pixels (1 = 100%)
+    #[arg(long, value_name = "FACTOR", default_value_t = 1.0, requires = "overlay")]
+    overlay_scale: f64,
+
     /// Overwrite the output file if it exists
     #[arg(short = 'y', long)]
     overwrite: bool,
@@ -108,6 +124,9 @@ fn run(args: Args) -> Result<(), core::Error> {
         threads: args.threads,
     };
     opts.validate()?;
+    if !(args.overlay_scale.is_finite() && args.overlay_scale > 0.0) {
+        return Err(core::Error::InvalidOption("--overlay-scale must be > 0".into()));
+    }
 
     let output = args.output.clone().unwrap_or_else(|| core::default_output_path(&args.input));
     if output.exists() && !args.overwrite {
@@ -119,6 +138,14 @@ fn run(args: Args) -> Result<(), core::Error> {
 
     let img = core::load_image(&args.input)?;
     let (w, h) = img.dimensions();
+    let overlay_img = args.overlay.as_deref().map(core::load_image).transpose()?;
+    let placement = overlay_img.as_ref().map(|ov| {
+        let mut p = OverlayPlacement { x: 0, y: 0, scale: args.overlay_scale };
+        let (ow, oh) = p.scaled_size(ov.width(), ov.height());
+        p.x = args.overlay_x.unwrap_or_else(|| centered_offset(w, ow));
+        p.y = args.overlay_y.unwrap_or_else(|| centered_offset(h, oh));
+        p
+    });
     let frames = opts.frame_count(w, h);
     let secs = opts.duration_secs(w, h);
     if !args.quiet {
@@ -130,6 +157,10 @@ fn run(args: Args) -> Result<(), core::Error> {
             opts.direction.axis_len(w, h) as f64 / secs,
             opts.direction.label(),
         );
+        if let (Some(path), Some(ov), Some(p)) = (&args.overlay, &overlay_img, &placement) {
+            let (ow, oh) = p.scaled_size(ov.width(), ov.height());
+            eprintln!("  + overlay {}: {ow}x{oh} at ({}, {})", path.display(), p.x, p.y);
+        }
     }
 
     let cancel = Arc::new(AtomicBool::new(false));
@@ -144,7 +175,8 @@ fn run(args: Args) -> Result<(), core::Error> {
             .unwrap()
             .progress_chars("█▉▊▋▌▍▎▏ "),
     );
-    let summary = core::render(&img, &opts, &output, |done, _| bar.set_position(done as u64), &cancel);
+    let overlay = overlay_img.as_ref().zip(placement).map(|(image, placement)| Overlay { image, placement });
+    let summary = core::render(&img, overlay, &opts, &output, |done, _| bar.set_position(done as u64), &cancel);
     bar.finish_and_clear();
     let summary = summary?;
 
