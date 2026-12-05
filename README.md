@@ -19,6 +19,7 @@ Neither program depends on the other. Neither needs ffmpeg or any other runtime 
 - **Direction**: content moves **Right to Left** (default), Left to Right, Top to Bottom, or Bottom to Top. Horizontal directions join the left and right edges; vertical directions join the top and bottom edges.
 - **Seam blur** (off by default): softens the join with a blur along the scroll axis that fades into the image over `blur-width` px on each side. The blur is baked into the image, so it travels with the content. Use it for images whose opposite edges don't match.
 - **Transparency**: transparent pixels are composited onto a background colour (default black).
+- **Overlay** (optional): a second, still image drawn on top of every frame. It does not scroll, so you can, for example, keep a train in place while the tracks move underneath it. The overlay keeps its own transparency, sits at any position (it may hang off the edges), and can be scaled. It is drawn after the seam blur, so it is never blurred.
 - **Output**: VP9 in WebM, BT.709, at the source resolution.
 
 ## GUI
@@ -30,8 +31,9 @@ Open `LoopWebM.app` (macOS) or run `loopwebm-gui` (Windows/Linux).
    - **Target FPS** and **Pixels per frame**
    - **Direction**: Right to Left, Left to Right, Top to Bottom, or Bottom to Top
    - **Blur the seam**: a switch, with a width setting
+   - **Overlay**: **Add overlay image…** puts a still image on top. Drag it in the preview to move it, or set **X** / **Y** (top-left corner, in image pixels) and **Scale** (100% = the overlay's own size). **Center** and **Fit** re-place it. A large overlay starts scaled down to fit.
    - **Advanced**: quality (CRF), encoder speed, background colour
-3. Watch the live preview; it plays at the chosen FPS. Click the preview to pause or play.
+3. Watch the live preview; it plays at the chosen FPS. Click the preview to pause or play; drag the overlay to move it.
 4. Click **Export WebM…**. A progress bar shows while it encodes, with a Cancel button.
 
 ## CLI
@@ -41,6 +43,8 @@ loopwebm input.png                          # writes input.webm, 30 fps, right�
 loopwebm input.png -o out.webm --fps 60 --direction ltr
 loopwebm tall.png --direction ttb --step 2            # vertical: top to bottom
 loopwebm input.jpg --seam-blur --blur-width 24 -y
+loopwebm tracks.png --overlay train.png --overlay-y 420   # still train, centred horizontally
+loopwebm tracks.png --overlay train.png --overlay-x 100 --overlay-y 380 --overlay-scale 0.5
 ```
 
 | Option | Default | Meaning |
@@ -55,6 +59,10 @@ loopwebm input.jpg --seam-blur --blur-width 24 -y
 | `--cpu-used` | 4 | Encoder speed: 0 (slowest/best) to 8 (fastest) |
 | `--bg` | `#000000` | Background colour for transparent pixels |
 | `--threads` | all cores | Encoder threads |
+| `--overlay` | | Still image drawn on top of every frame (transparency is kept) |
+| `--overlay-x` | centred | Overlay left edge in px (may be negative) |
+| `--overlay-y` | centred | Overlay top edge in px (may be negative) |
+| `--overlay-scale` | 1 | Overlay size relative to its own pixels (0.5 = half size) |
 | `-y, --overwrite` | | Replace an existing output file |
 | `-q, --quiet` | | Only print errors |
 
@@ -133,7 +141,7 @@ git push origin v0.2.0
 ## Project layout
 
 ```
-crates/loopwebm-core   frames.rs (wrap scroll + seam blur), color.rs (RGB→I420),
+crates/loopwebm-core   frames.rs (wrap scroll + seam blur), overlay.rs (still overlay), color.rs (RGB→I420),
                        encode.rs + vpx_shim.c (libvpx VP9), webm.rs (pure-Rust WebM muxer)
 crates/loopwebm-cli    clap CLI
 crates/loopwebm-gui    eframe/egui desktop app

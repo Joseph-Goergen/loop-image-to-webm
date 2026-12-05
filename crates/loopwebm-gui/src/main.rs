@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
 use image::RgbaImage;
-use loopwebm_core::{self as core, Axis, Direction, FramePlan, LoopOptions, RenderSummary};
+use loopwebm_core::{self as core, Axis, Direction, FramePlan, LoopOptions, OverlayPlacement, RenderSummary};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -31,6 +31,17 @@ struct Loaded {
     preview: RgbaImage,
 }
 
+/// Which image a file is loaded into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    /// The image that scrolls.
+    Background,
+    /// The still image drawn on top.
+    Overlay,
+}
+
+type Pending = (Slot, PathBuf, Receiver<Result<Loaded, core::Error>>);
+
 struct Job {
     done: Arc<AtomicU32>,
     total: u32,
@@ -48,10 +59,17 @@ enum Status {
 struct App {
     opts: LoopOptions,
     image: Option<Loaded>,
-    loading: Option<(PathBuf, Receiver<Result<Loaded, core::Error>>)>,
+    /// Images being decoded on background threads (at most one per slot).
+    loading: Vec<Pending>,
     texture: Option<TextureHandle>,
     /// Options the current texture was built with (blur / background).
     texture_key: Option<(bool, u32, [u8; 3], Axis)>,
+    overlay: Option<Loaded>,
+    overlay_texture: Option<TextureHandle>,
+    /// Overlay position and scale, in full-resolution background pixels.
+    overlay_place: OverlayPlacement,
+    /// Pointer position and overlay x/y when an overlay drag began.
+    drag: Option<(egui::Pos2, (i32, i32))>,
     anim_start: Instant,
     playing: bool,
     job: Option<Job>,
@@ -64,9 +82,13 @@ impl App {
         let mut app = Self {
             opts: LoopOptions::default(),
             image: None,
-            loading: None,
+            loading: Vec::new(),
             texture: None,
             texture_key: None,
+            overlay: None,
+            overlay_texture: None,
+            overlay_place: OverlayPlacement::default(),
+            drag: None,
             anim_start: Instant::now(),
             playing: true,
             job: None,
@@ -74,12 +96,12 @@ impl App {
         };
         // Allow `loopwebm-gui path/to/image.png`.
         if let Some(p) = std::env::args_os().nth(1) {
-            app.load(PathBuf::from(p));
+            app.load(PathBuf::from(p), Slot::Background);
         }
         app
     }
 
-    fn load(&mut self, path: PathBuf) {
+    fn load(&mut self, path: PathBuf, slot: Slot) {
         let (tx, rx) = mpsc::channel();
         let p = path.clone();
         std::thread::spawn(move || {
@@ -89,24 +111,35 @@ impl App {
             });
             let _ = tx.send(r);
         });
-        self.loading = Some((path, rx));
+        // A newer pick for the same slot wins.
+        self.loading.retain(|(s, _, _)| *s != slot);
+        self.loading.push((slot, path, rx));
         self.status = Status::Idle;
     }
 
+    fn is_loading(&self, slot: Slot) -> bool {
+        self.loading.iter().any(|(s, _, _)| *s == slot)
+    }
+
+    fn pick_image() -> Option<PathBuf> {
+        rfd::FileDialog::new().add_filter("Images", core::SUPPORTED_EXTENSIONS).pick_file()
+    }
+
     fn poll_background(&mut self) {
-        if let Some((path, rx)) = &self.loading {
-            if let Ok(r) = rx.try_recv() {
-                match r {
-                    Ok(l) => {
-                        self.image = Some(l);
-                        self.texture = None;
-                        self.texture_key = None;
-                        self.anim_start = Instant::now();
-                        self.status = Status::Idle;
-                    }
-                    Err(e) => self.status = Status::Error(format!("{}: {e}", path.display())),
+        let mut i = 0;
+        while i < self.loading.len() {
+            let r = match self.loading[i].2.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    i += 1;
+                    continue;
                 }
-                self.loading = None;
+                Ok(r) => r,
+                Err(mpsc::TryRecvError::Disconnected) => Err(core::Error::InvalidOption("loader stopped unexpectedly".into())),
+            };
+            let (slot, path, _) = self.loading.remove(i);
+            match r {
+                Ok(l) => self.finish_load(slot, l),
+                Err(e) => self.status = Status::Error(format!("{}: {e}", path.display())),
             }
         }
         if let Some(job) = &self.job {
@@ -128,11 +161,58 @@ impl App {
         }
     }
 
+    fn finish_load(&mut self, slot: Slot, l: Loaded) {
+        match slot {
+            Slot::Background => {
+                self.image = Some(l);
+                self.texture = None;
+                self.texture_key = None;
+                self.anim_start = Instant::now();
+                self.refit_overlay(false);
+            }
+            Slot::Overlay => {
+                self.overlay = Some(l);
+                self.overlay_texture = None;
+                self.drag = None;
+                self.refit_overlay(true);
+            }
+        }
+        self.status = Status::Idle;
+    }
+
+    /// Scale the overlay to fit the background and centre it. Unless `force`, only
+    /// when it is no longer (mostly) visible, e.g. after switching to a smaller background.
+    fn refit_overlay(&mut self, force: bool) {
+        let (Some(img), Some(ov)) = (&self.image, &self.overlay) else { return };
+        let canvas = img.full.dimensions();
+        let (ow, oh) = ov.full.dimensions();
+        let p = self.overlay_place;
+        if !force && clamp_placement(p, canvas, p.scaled_size(ow, oh)) == p && p.scale <= max_scale(ow, oh) {
+            return;
+        }
+        let scale = OverlayPlacement::fit_scale(canvas.0, canvas.1, ow, oh);
+        self.overlay_place = OverlayPlacement::centered(canvas.0, canvas.1, ow, oh, scale);
+    }
+
+    /// Change the overlay scale, keeping its centre where it is.
+    fn set_overlay_scale(&mut self, scale: f64) {
+        let (Some(img), Some(ov)) = (&self.image, &self.overlay) else { return };
+        let (ow, oh) = ov.full.dimensions();
+        let p = self.overlay_place;
+        let (w, h) = p.scaled_size(ow, oh);
+        let (cx, cy) = (p.x as f64 + w as f64 / 2.0, p.y as f64 + h as f64 / 2.0);
+        let mut n = OverlayPlacement { scale, ..p };
+        let (nw, nh) = n.scaled_size(ow, oh);
+        n.x = (cx - nw as f64 / 2.0).round() as i32;
+        n.y = (cy - nh as f64 / 2.0).round() as i32;
+        self.overlay_place = clamp_placement(n, img.full.dimensions(), (nw, nh));
+    }
+
     fn handle_drops(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         if let Some(p) = dropped.into_iter().next() {
             if self.job.is_none() {
-                self.load(p);
+                self.load(p, Slot::Background);
             }
         }
     }
@@ -156,6 +236,17 @@ impl App {
         self.texture_key = Some(key);
     }
 
+    fn ensure_overlay_texture(&mut self, ctx: &egui::Context) {
+        let Some(ov) = &self.overlay else { return };
+        if self.overlay_texture.is_some() {
+            return;
+        }
+        // Keep the overlay's own transparency.
+        let size = [ov.preview.width() as usize, ov.preview.height() as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, ov.preview.as_raw());
+        self.overlay_texture = Some(ctx.load_texture("overlay", color, TextureOptions::LINEAR));
+    }
+
     fn start_export(&mut self) {
         let Some(img) = &self.image else { return };
         let default_name = img
@@ -177,8 +268,10 @@ impl App {
         let total = self.opts.frame_count(img.full.width(), img.full.height());
         let (tx, rx) = mpsc::channel();
         let (full, opts, d, c) = (img.full.clone(), self.opts.clone(), done.clone(), cancel.clone());
+        let ov = self.overlay.as_ref().map(|o| (o.full.clone(), self.overlay_place));
         std::thread::spawn(move || {
-            let r = core::render(&full, &opts, &out, |n, _| d.store(n, Ordering::Relaxed), &c);
+            let overlay = ov.as_ref().map(|(image, placement)| core::Overlay { image: &**image, placement: *placement });
+            let r = core::render(&full, overlay, &opts, &out, |n, _| d.store(n, Ordering::Relaxed), &c);
             let _ = tx.send(r);
         });
         self.job = Some(Job { done, total, cancel, rx, started: Instant::now() });
@@ -194,11 +287,8 @@ impl App {
 
         ui.add_enabled_ui(!busy, |ui| {
             if ui.button("Open image…").clicked() {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Images", core::SUPPORTED_EXTENSIONS)
-                    .pick_file()
-                {
-                    self.load(p);
+                if let Some(p) = Self::pick_image() {
+                    self.load(p, Slot::Background);
                 }
             }
             ui.separator();
@@ -256,6 +346,10 @@ impl App {
             if self.opts.seam_blur {
                 ui.add(egui::Slider::new(&mut self.opts.blur_width, 1..=256).text("px each side").logarithmic(true));
             }
+            ui.add_space(8.0);
+
+            ui.label(RichText::new("Overlay").strong());
+            self.overlay_controls(ui);
             ui.add_space(8.0);
 
             egui::CollapsingHeader::new("Advanced").default_open(false).show(ui, |ui| {
@@ -319,10 +413,83 @@ impl App {
         }
     }
 
+    fn overlay_controls(&mut self, ui: &mut egui::Ui) {
+        let Some(ov) = &self.overlay else {
+            let has_bg = self.image.is_some();
+            let label = if self.is_loading(Slot::Overlay) { "Loading overlay…" } else { "Add overlay image…" };
+            if ui.add_enabled(has_bg, egui::Button::new(label)).clicked() {
+                if let Some(p) = Self::pick_image() {
+                    self.load(p, Slot::Overlay);
+                }
+            }
+            let hint = if has_bg { "A still image drawn on top that doesn't scroll" } else { "Open a background image first" };
+            ui.label(RichText::new(hint).weak().small());
+            return;
+        };
+        let (ow, oh) = ov.full.dimensions();
+        ui.label(format!("{}  ({ow} × {oh})", file_name(&ov.path)));
+        let (mut replace, mut remove) = (false, false);
+        ui.horizontal(|ui| {
+            replace = ui.button("Replace…").clicked();
+            remove = ui.button("Remove").clicked();
+        });
+        if remove {
+            self.overlay = None;
+            self.overlay_texture = None;
+            self.drag = None;
+            return;
+        }
+        if replace {
+            if let Some(p) = Self::pick_image() {
+                self.load(p, Slot::Overlay);
+            }
+        }
+        let Some(img) = &self.image else { return };
+        let (cw, ch) = img.full.dimensions();
+
+        let (w, h) = self.overlay_place.scaled_size(ow, oh);
+        let (x_lo, x_hi) = axis_range(cw, w);
+        let (y_lo, y_hi) = axis_range(ch, h);
+        let mut pct = self.overlay_place.scale * 100.0;
+        let max_pct = max_scale(ow, oh) * 100.0;
+        let mut new_scale = None;
+        egui::Grid::new("overlay").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+            ui.label("X");
+            ui.add(egui::DragValue::new(&mut self.overlay_place.x).range(x_lo..=x_hi).suffix(" px"));
+            ui.end_row();
+            ui.label("Y");
+            ui.add(egui::DragValue::new(&mut self.overlay_place.y).range(y_lo..=y_hi).suffix(" px"));
+            ui.end_row();
+            ui.label("Scale");
+            let range = 1.0f64.min(pct)..=max_pct.max(pct);
+            let slider = egui::Slider::new(&mut pct, range)
+                .logarithmic(true)
+                .max_decimals(1)
+                .suffix(" %");
+            if ui.add(slider).on_hover_text("100 % = the overlay's own size").changed() {
+                new_scale = Some(pct / 100.0);
+            }
+            ui.end_row();
+        });
+        if let Some(s) = new_scale {
+            self.set_overlay_scale(s);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Center").clicked() {
+                self.overlay_place = OverlayPlacement::centered(cw, ch, ow, oh, self.overlay_place.scale);
+            }
+            if ui.button("Fit").on_hover_text("Scale to fit the frame and centre it").clicked() {
+                let scale = OverlayPlacement::fit_scale(cw, ch, ow, oh);
+                self.overlay_place = OverlayPlacement::centered(cw, ch, ow, oh, scale);
+            }
+        });
+        ui.label(RichText::new("Drag it in the preview to move it").weak().small());
+    }
+
     fn preview(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_rect_before_wrap();
         let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
-        let (rect, resp) = ui.allocate_exact_size(avail.size(), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(avail.size(), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         let visuals = ui.visuals().clone();
 
@@ -346,15 +513,59 @@ impl App {
                     Axis::Vertical => Vec2::new(0.0, size.y),
                 };
 
+                // Overlay: placed in full-resolution pixels, `disp` screen points per pixel.
+                let busy = self.job.is_some();
+                let disp = size.x / full_w as f32;
+                let ov_size = self.overlay.as_ref().map(|o| self.overlay_place.scaled_size(o.full.width(), o.full.height()));
+                let ov_rect = |p: &OverlayPlacement, (w, h): (u32, u32)| {
+                    egui::Rect::from_min_size(
+                        area.min + Vec2::new(p.x as f32, p.y as f32) * disp,
+                        Vec2::new(w as f32, h as f32) * disp,
+                    )
+                };
+                if let Some(sz) = ov_size {
+                    // Only a drag that starts on the overlay moves it.
+                    if resp.drag_started() && !busy {
+                        let origin = ui.input(|i| i.pointer.press_origin());
+                        if let Some(origin) = origin.filter(|o| ov_rect(&self.overlay_place, sz).contains(*o)) {
+                            self.drag = Some((origin, (self.overlay_place.x, self.overlay_place.y)));
+                        }
+                    }
+                    if let (Some((start, (sx, sy))), Some(pos)) = (self.drag, resp.interact_pointer_pos()) {
+                        let d = (pos - start) / disp;
+                        let p = OverlayPlacement { x: sx + d.x.round() as i32, y: sy + d.y.round() as i32, ..self.overlay_place };
+                        self.overlay_place = clamp_placement(p, (full_w, full_h), sz);
+                    }
+                }
+                if !resp.dragged() {
+                    self.drag = None;
+                }
+
                 let clip = painter.with_clip_rect(area);
                 let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
                 for i in 0..2 {
                     let r = egui::Rect::from_min_size(area.min + step * (i as f32 - frac), size);
                     clip.image(tex.id(), r, uv, Color32::WHITE);
                 }
+                if let (Some(sz), Some(ov_tex)) = (ov_size, &self.overlay_texture) {
+                    let r = ov_rect(&self.overlay_place, sz);
+                    clip.image(ov_tex.id(), r, uv, Color32::WHITE);
+                    let dragging = self.drag.is_some();
+                    let hovered = !busy && resp.hover_pos().is_some_and(|p| r.contains(p));
+                    if dragging || hovered {
+                        // Unclipped, so the parts hanging off the frame are outlined too.
+                        painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::from_white_alpha(170)), egui::StrokeKind::Outside);
+                        ui.ctx().set_cursor_icon(if dragging { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+                    }
+                }
                 painter.rect_stroke(area, 2.0, Stroke::new(1.0, visuals.weak_text_color()), egui::StrokeKind::Outside);
 
-                let label = if self.playing { "click to pause" } else { "click to play" };
+                let label = match (self.playing, self.overlay.is_some()) {
+                    (true, false) => "click to pause",
+                    (false, false) => "click to play",
+                    (true, true) => "click to pause, drag the overlay to move it",
+                    (false, true) => "click to play, drag the overlay to move it",
+                };
                 painter.text(
                     area.left_bottom() + Vec2::new(8.0, -8.0),
                     egui::Align2::LEFT_BOTTOM,
@@ -371,7 +582,7 @@ impl App {
                 }
             }
             _ => {
-                let msg = if self.loading.is_some() {
+                let msg = if self.is_loading(Slot::Background) {
                     "Loading…"
                 } else {
                     "Drop an image here\nor click to choose one"
@@ -384,11 +595,8 @@ impl App {
                     visuals.weak_text_color(),
                 );
                 if resp.clicked() && self.job.is_none() {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("Images", core::SUPPORTED_EXTENSIONS)
-                        .pick_file()
-                    {
-                        self.load(p);
+                    if let Some(p) = Self::pick_image() {
+                        self.load(p, Slot::Background);
                     }
                 }
             }
@@ -414,7 +622,8 @@ impl eframe::App for App {
         self.poll_background();
         self.handle_drops(ctx);
         self.ensure_texture(ctx);
-        if self.job.is_some() || self.loading.is_some() {
+        self.ensure_overlay_texture(ctx);
+        if self.job.is_some() || !self.loading.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
@@ -476,6 +685,25 @@ fn downscale(img: &RgbaImage, max: u32) -> RgbaImage {
     let nw = ((w as f64 * s).round() as u32).max(1);
     let nh = ((h as f64 * s).round() as u32).max(1);
     image::imageops::resize(img, nw, nh, image::imageops::FilterType::Triangle)
+}
+
+/// Overlay positions along one axis that keep at least 16 px of it (or all of it,
+/// if smaller) on the frame.
+fn axis_range(canvas: u32, size: u32) -> (i32, i32) {
+    let keep = size.min(16).min(canvas) as i64;
+    let lo = (keep - size as i64).max(i32::MIN as i64) as i32;
+    (lo, (canvas as i64 - keep) as i32)
+}
+
+fn clamp_placement(p: OverlayPlacement, canvas: (u32, u32), size: (u32, u32)) -> OverlayPlacement {
+    let (xl, xh) = axis_range(canvas.0, size.0);
+    let (yl, yh) = axis_range(canvas.1, size.1);
+    OverlayPlacement { x: p.x.clamp(xl, xh), y: p.y.clamp(yl, yh), ..p }
+}
+
+/// Largest overlay scale offered: 400 %, or less if that would exceed the size limit.
+fn max_scale(width: u32, height: u32) -> f64 {
+    (core::overlay::MAX_OVERLAY_SIDE as f64 / width.max(height).max(1) as f64).min(4.0)
 }
 
 fn file_name(p: &Path) -> String {

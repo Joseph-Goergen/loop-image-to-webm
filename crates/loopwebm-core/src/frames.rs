@@ -18,10 +18,8 @@ impl Source {
         let (width, height) = img.dimensions();
         let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
         for p in img.pixels() {
-            let a = p[3] as u32;
             for c in 0..3 {
-                let v = (p[c] as u32 * a + background[c] as u32 * (255 - a) + 127) / 255;
-                rgb.push(v as u8);
+                rgb.push(over(p[c], background[c], p[3]));
             }
         }
         Self { width, height, rgb }
@@ -41,6 +39,13 @@ impl Source {
         let w = self.width as usize * 3;
         &self.rgb[y as usize * w..(y as usize + 1) * w]
     }
+}
+
+/// One channel of `fg` with alpha `a` composited over an opaque `bg` (straight alpha, rounded).
+#[inline]
+pub(crate) fn over(fg: u8, bg: u8, a: u8) -> u8 {
+    let a = a as u32;
+    ((fg as u32 * a + bg as u32 * (255 - a) + 127) / 255) as u8
 }
 
 /// Blend a Gaussian blur into the pixels near the junction where the image wraps.
